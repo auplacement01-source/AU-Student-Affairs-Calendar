@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import calendar
+import io
+import json
+import uuid
+from datetime import date, datetime, time
+
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+st.set_page_config(page_title="Annual Activity Calendar | Student Affairs", page_icon="📅", layout="wide", initial_sidebar_state="expanded")
+
+OFFICES = ["SSC", "Placement", "Alumni", "Joint"]
+OFFICE_LABEL = {"SSC": "Student Support Center", "Placement": "Placement Office", "Alumni": "Alumni Office", "Joint": "Joint Activities"}
+DEFAULT_COLORS = {"SSC": "#2563eb", "Placement": "#059669", "Alumni": "#f97316", "Joint": "#9333ea"}
+CATEGORIES = ["Workshop", "Seminar", "Training", "Orientation", "Competition", "Meeting", "Conference", "Community Service", "Career Fair", "Other"]
+PRIORITIES = ["Low", "Medium", "High", "Critical"]
+STATUSES = ["Planned", "Confirmed", "Completed", "Pending", "Cancelled"]
+DEFAULT_SETTINGS = {"universityName": "Air University Islamabad", "directorateName": "Directorate of Student Affairs", "academicYear": f"{date.today().year}-{date.today().year + 1}", "session": "2026–2027", "preparedBy": "Directorate of Student Affairs", "version": "1.0", "footerWebsite": "", "footerEmail": "", "footerPhone": "", "colors": DEFAULT_COLORS.copy()}
+FIELDS = ["id", "office", "name", "category", "date", "startTime", "endTime", "venue", "coordinator", "audience", "priority", "status", "description", "notes"]
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+html, body, [class*="css"] {font-family: Inter, system-ui, sans-serif;}
+.block-container {padding-top: 1.5rem; padding-bottom: 5rem; max-width: 1600px;}
+[data-testid="stSidebar"] {background: #fff; border-right: 1px solid #e2e8f0;}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] p {font-size: .93rem;}
+.portal-header {background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:22px 24px;margin-bottom:16px;}
+.portal-title {color:#1e40af;font-size:clamp(1.45rem,3vw,2.1rem);font-weight:800;text-align:center;margin:4px 0;}
+.portal-subtitle {text-align:center;color:#475569;font-weight:600;}
+.kpi {border-radius:16px;padding:17px 18px;box-shadow:0 1px 4px #0f172a12;color:white;min-height:92px;}
+.kpi-label {font-size:.78rem;opacity:.9;font-weight:500}.kpi-value {font-size:1.9rem;font-weight:800;margin-top:3px;}
+.card {background:#fff;border:1px solid #e2e8f0;border-radius:16px;padding:18px;margin-bottom:14px;}
+.month-title {background:linear-gradient(90deg,#eff6ff,white);color:#1e40af;padding:12px 15px;font-size:1.05rem;font-weight:700;border:1px solid #e2e8f0;border-radius:12px 12px 0 0;}
+.cal-grid {display:grid;grid-template-columns:repeat(7,minmax(0,1fr));border-left:1px solid #e2e8f0;}
+.cal-day {min-height:100px;padding:5px;border-right:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;overflow:hidden;font-size:.75rem;background:white;}
+.cal-day.today {background:#eff6ff}.cal-day.blank {background:#f8fafc}.dow {text-align:center;padding:7px 2px;border:1px solid #e2e8f0;background:#f8fafc;color:#64748b;font-size:.7rem;font-weight:700;}
+.event {color:white;border-radius:5px;padding:3px 5px;margin:3px 0;font-size:.67rem;line-height:1.2;overflow:hidden;}
+.meta {background:#f8fafc;border:1px solid #e2e8f0;border-radius:9px;padding:8px 10px;font-size:.78rem;}
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)
+
+if "activities" not in st.session_state:
+    st.session_state.activities = []
+if "settings" not in st.session_state:
+    st.session_state.settings = json.loads(json.dumps(DEFAULT_SETTINGS))
+if "view" not in st.session_state:
+    st.session_state.view = "Dashboard"
+
+settings = st.session_state.settings
+activities = st.session_state.activities
+
+
+def clean_activity(raw):
+    row = {k: raw.get(k, "") for k in FIELDS}
+    row["id"] = str(row["id"] or uuid.uuid4())
+    row["office"] = row["office"] if row["office"] in OFFICES else "SSC"
+    row["category"] = row["category"] if row["category"] in CATEGORIES else "Other"
+    row["priority"] = row["priority"] if row["priority"] in PRIORITIES else "Medium"
+    row["status"] = row["status"] if row["status"] in STATUSES else "Planned"
+    row["date"] = str(row["date"] or date.today().isoformat())[:10]
+    return row
+
+
+def button_style(color):
+    return f"background-color:{color};color:white;border-radius:12px;padding:18px;"
+
+
+def make_csv(rows):
+    return pd.DataFrame([{k: a.get(k, "") for k in FIELDS} for a in rows], columns=FIELDS).to_csv(index=False).encode("utf-8-sig")
+
+
+def make_xlsx(rows):
+    buf = io.BytesIO()
+    pd.DataFrame([{k: a.get(k, "") for k in FIELDS} for a in rows], columns=FIELDS).to_excel(buf, index=False)
+    return buf.getvalue()
+
+
+def matches(a, f):
+    checks = [("office", "office"), ("month", "date"), ("category", "category"), ("priority", "priority"), ("status", "status")]
+    for fk, ak in checks:
+        if f.get(fk) and not str(a.get(ak, "")).startswith(f[fk]) if fk == "month" else f.get(fk) and a.get(ak) != f[fk]:
+            return False
+    for key in ("venue", "coordinator"):
+        if f.get(key) and f[key].lower() not in str(a.get(key, "")).lower():
+            return False
+    q = f.get("search", "").lower().strip()
+    return not q or q in " ".join(str(a.get(k, "")) for k in ["name", "category", "venue", "coordinator", "description"]).lower()
+
+
+def edit_activity_dialog(activity=None):
+    is_new = activity is None
+    a = clean_activity(activity or {"date": date.today().isoformat(), "startTime": "10:00", "endTime": "12:00"})
+    with st.form("activity_editor"):
+        st.subheader("Activity Details")
+        c1, c2 = st.columns(2)
+        office = c1.selectbox("Office", OFFICES, index=OFFICES.index(a["office"]))
+        category = c2.selectbox("Category", CATEGORIES, index=CATEGORIES.index(a["category"]))
+        name = st.text_input("Activity Name", a["name"])
+        description = st.text_area("Description", a["description"])
+        c1, c2 = st.columns(2)
+        try: initial_date = date.fromisoformat(a["date"])
+        except ValueError: initial_date = date.today()
+        activity_date = c1.date_input("Date", initial_date)
+        venue = c2.text_input("Venue", a["venue"])
+        c1, c2 = st.columns(2)
+        def parse_time(value, fallback):
+            try: return time.fromisoformat(str(value))
+            except ValueError: return fallback
+        start = c1.time_input("Start Time", parse_time(a["startTime"], time(10, 0)))
+        end = c2.time_input("End Time", parse_time(a["endTime"], time(12, 0)))
+        c1, c2 = st.columns(2)
+        coordinator = c1.text_input("Coordinator", a["coordinator"])
+        audience = c2.text_input("Target Audience", a["audience"])
+        c1, c2 = st.columns(2)
+        priority = c1.selectbox("Priority", PRIORITIES, index=PRIORITIES.index(a["priority"]))
+        status = c2.selectbox("Status", STATUSES, index=STATUSES.index(a["status"]))
+        notes = st.text_area("Notes", a["notes"])
+        submitted = st.form_submit_button("Save Activity", type="primary", use_container_width=True)
+        if submitted:
+            if not name.strip(): st.error("Activity Name is required.")
+            else:
+                new = clean_activity({"id": a["id"], "office": office, "category": category, "name": name.strip(), "description": description, "date": activity_date.isoformat(), "venue": venue, "startTime": start.strftime("%H:%M"), "endTime": end.strftime("%H:%M"), "coordinator": coordinator, "audience": audience, "priority": priority, "status": status, "notes": notes})
+                if is_new: activities.append(new)
+                else: activities[:] = [new if x["id"] == a["id"] else x for x in activities]
+                st.success("Activity saved.")
+                st.rerun()
+
+
+def filters_ui(key="filters"):
+    months = sorted({str(a.get("date", ""))[:7] for a in activities if a.get("date")})
+    with st.expander("Search & filters", expanded=True):
+        c = st.columns([2, 1, 1, 1, 1])
+        f = {"search": c[0].text_input("Search activities", key=f"{key}_search"),
+             "office": c[1].selectbox("Office", [""] + OFFICES, format_func=lambda x: "All Offices" if x == "" else OFFICE_LABEL[x], key=f"{key}_office"),
+             "month": c[2].selectbox("Month", [""] + months, format_func=lambda x: "All Months" if x == "" else x, key=f"{key}_month"),
+             "category": c[3].selectbox("Category", [""] + CATEGORIES, format_func=lambda x: "All Categories" if x == "" else x, key=f"{key}_category"),
+             "priority": c[4].selectbox("Priority", [""] + PRIORITIES, format_func=lambda x: "Any Priority" if x == "" else x, key=f"{key}_priority")}
+        c2 = st.columns([1, 1, 2, 2, 1])
+        f["status"] = c2[0].selectbox("Status", [""] + STATUSES, format_func=lambda x: "Any Status" if x == "" else x, key=f"{key}_status")
+        f["venue"] = c2[1].text_input("Venue", key=f"{key}_venue")
+        f["coordinator"] = c2[2].text_input("Coordinator", key=f"{key}_coord")
+        if c2[-1].button("Reset", key=f"{key}_reset"):
+            for suffix in ["search", "office", "month", "category", "priority", "status", "venue", "coord"]:
+                st.session_state.pop(f"{key}_{suffix}", None)
+            st.rerun()
+    return f
+
+
+def event_editor(a):
+    col1, col2 = st.columns([5, 1])
+    col1.markdown(f"**{a.get('startTime','')}** {a['name']}  ·  {OFFICE_LABEL[a['office']]}")
+    if col2.button("Edit", key=f"edit_{a['id']}"):
+        st.session_state.editing = a["id"]
+        st.rerun()
+
+
+def render_dashboard():
+    st.markdown("## Overview")
+    st.caption("Snapshot of the academic year across all offices.")
+    today = date.today().isoformat()
+    stats = [("Total Activities", len(activities), "#1e40af"), ("Student Support Center", sum(a["office"]=="SSC" for a in activities), "#2563eb"), ("Placement Office", sum(a["office"]=="Placement" for a in activities), "#059669"), ("Alumni Office", sum(a["office"]=="Alumni" for a in activities), "#f97316"), ("Joint Activities", sum(a["office"]=="Joint" for a in activities), "#9333ea"), ("Completed", sum(a["status"]=="Completed" for a in activities), "#1e293b"), ("Upcoming", sum(a["date"]>=today and a["status"]!="Cancelled" for a in activities), "#0284c7"), ("Pending", sum(a["status"]=="Pending" for a in activities), "#f59e0b"), ("Cancelled", sum(a["status"]=="Cancelled" for a in activities), "#e11d48")]
+    cols = st.columns(5)
+    for i, (label, value, color) in enumerate(stats):
+        cols[i % 5].markdown(f'<div class="kpi" style="background:{color}"><div class="kpi-label">{label}</div><div class="kpi-value">{value}</div></div>', unsafe_allow_html=True)
+    st.write("")
+    left, right = st.columns([1.6, 1])
+    upcoming = sorted([a for a in activities if a["date"] >= today and a["status"] != "Cancelled"], key=lambda a:a["date"])[:8]
+    with left:
+        st.markdown('<div class="card">', unsafe_allow_html=True)
+        st.subheader("Upcoming Activities")
+        if not upcoming: st.info("No upcoming activities.")
+        for a in upcoming:
+            st.markdown(f"<div style='border-left:5px solid {settings['colors'][a['office']]};padding:7px 10px;margin:7px 0;background:#f8fafc;border-radius:5px'><b>{a['name']}</b><br><small>{a['date']} · {a.get('startTime','')} · {a.get('venue') or 'Venue TBA'} · {OFFICE_LABEL[a['office']]}</small></div>", unsafe_allow_html=True)
+        st.markdown('</div>', unsafe_allow_html=True)
+    with right:
+        counts = pd.DataFrame({"Office": [OFFICE_LABEL[o] for o in OFFICES], "Activities": [sum(a["office"] == o for a in activities) for o in OFFICES]})
+        fig = px.pie(counts, names="Office", values="Activities", hole=.55, color="Office", color_discrete_map={OFFICE_LABEL[o]:settings["colors"][o] for o in OFFICES})
+        fig.update_layout(margin=dict(l=8,r=8,t=25,b=8),legend=dict(orientation="h",y=-.18))
+        st.markdown('<div class="card">', unsafe_allow_html=True); st.subheader("Distribution by Office"); st.plotly_chart(fig, use_container_width=True); st.markdown('</div>', unsafe_allow_html=True)
+
+
+def render_calendar(filtered):
+    try: start_year = int(settings["academicYear"].split("-")[0])
+    except (ValueError, IndexError): start_year = date.today().year
+    st.markdown("## Annual Activity Calendar")
+    st.caption("Academic-year calendar · Drag-and-drop rescheduling is replaced with quick date editing in Streamlit.")
+    legend = "　　".join([f"<span style='color:{settings['colors'][o]}'>●</span> {OFFICE_LABEL[o]}" for o in OFFICES])
+    st.markdown(f"<div class='card'><b>Legend:</b>{legend}</div>", unsafe_allow_html=True)
+    for i in range(12):
+        month = (7 + i) % 12
+        year = start_year if i < 5 else start_year + 1
+        first_weekday, days_count = calendar.monthrange(year, month + 1)
+        # Monday-first calendar
+        st.markdown(f"<div class='month-title'>{calendar.month_name[month+1]} {year} <span style='float:right;font-size:.75rem;color:#64748b;font-weight:500'>{sum(1 for a in filtered if a['date'][:7] == f'{year}-{month+1:02d}')} activities</span></div>", unsafe_allow_html=True)
+        st.markdown("<div class='cal-grid'>" + "".join(f"<div class='dow'>{d}</div>" for d in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"]) + "</div>", unsafe_allow_html=True)
+        offset = first_weekday
+        cells = [None] * offset + list(range(1, days_count + 1))
+        cells += [None] * ((7 - len(cells) % 7) % 7)
+        html = "<div class='cal-grid'>"
+        for day_num in cells:
+            if day_num is None: html += "<div class='cal-day blank'></div>"; continue
+            daystr = f"{year}-{month+1:02d}-{day_num:02d}"
+            day_acts = [a for a in filtered if a["date"] == daystr]
+            css = "today" if daystr == date.today().isoformat() else ""
+            html += f"<div class='cal-day {css}'><b>{day_num}</b>"
+            for a in day_acts[:3]:
+                html += f"<div class='event' style='background:{settings['colors'][a['office']]}' title='{a['name']}'>{a.get('startTime','')} {a['name']}</div>"
+            if len(day_acts)>3: html += f"<small>+{len(day_acts)-3} more</small>"
+            html += "</div>"
+        st.markdown(html + "</div>", unsafe_allow_html=True)
+        # Accessible edit list after month, allows moving dates without hidden interactions.
+        month_items = [a for a in filtered if a["date"].startswith(f"{year}-{month+1:02d}")]
+        if month_items:
+            with st.expander(f"Edit / reschedule {len(month_items)} activities in {calendar.month_name[month+1]}"):
+                for a in sorted(month_items, key=lambda x:(x["date"],x.get("startTime",""))): event_editor(a)
+
+
+def render_activities(filtered):
+    st.markdown("## All Activities")
+    st.caption(f"Showing {len(filtered)} of {len(activities)} activities.")
+    rows = []
+    for a in sorted(filtered, key=lambda x:(x["date"],x.get("startTime",""))):
+        rows.append({"Date":a["date"],"Office":OFFICE_LABEL[a["office"]],"Activity":a["name"],"Category":a["category"],"Venue":a["venue"],"Priority":a["priority"],"Status":a["status"],"Coordinator":a["coordinator"]})
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    for a in sorted(filtered, key=lambda x:x["date"]):
+        with st.expander(f"{a['date']} · {a['name']} · {OFFICE_LABEL[a['office']]}"):
+            st.write(a.get("description") or "No description")
+            c1,c2,c3=st.columns(3)
+            if c1.button("Edit",key=f"listedit_{a['id']}"): st.session_state.editing=a["id"]; st.rerun()
+            if c2.button("Duplicate",key=f"dup_{a['id']}"):
+                clone=dict(a); clone["id"]=str(uuid.uuid4()); clone["name"] += " (Copy)"; activities.append(clone); st.success("Activity duplicated."); st.rerun()
+            if c3.button("Delete",key=f"del_{a['id']}"):
+                activities[:]=[x for x in activities if x["id"]!=a["id"]]; st.rerun()
+
+
+def render_reports():
+    st.markdown("## Reports & Analytics")
+    if not activities: st.info("Add or import activities to see analytics."); return
+    c1,c2=st.columns(2)
+    office_df=pd.DataFrame({"Office":[OFFICE_LABEL[o] for o in OFFICES],"Count":[sum(a['office']==o for a in activities) for o in OFFICES]})
+    fig=px.pie(office_df,names="Office",values="Count",hole=.55,color="Office",color_discrete_map={OFFICE_LABEL[o]:settings['colors'][o] for o in OFFICES})
+    c1.markdown('<div class="card">',unsafe_allow_html=True); c1.subheader("Activities by Office"); c1.plotly_chart(fig,use_container_width=True); c1.markdown('</div>',unsafe_allow_html=True)
+    monthly=pd.DataFrame([{"Month":a['date'][:7],"Activities":1} for a in activities]).groupby("Month",as_index=False).sum().sort_values("Month")
+    f=px.line(monthly,x="Month",y="Activities",markers=True,color_discrete_sequence=["#1e40af"])
+    c2.markdown('<div class="card">',unsafe_allow_html=True); c2.subheader("Activities by Month"); c2.plotly_chart(f,use_container_width=True); c2.markdown('</div>',unsafe_allow_html=True)
+    c3,c4=st.columns(2)
+    cat=pd.DataFrame([{"Category":a['category']} for a in activities]).value_counts().rename("Count").reset_index().sort_values("Count")
+    f=px.bar(cat,x="Count",y="Category",orientation="h",color_discrete_sequence=["#2563eb"])
+    c3.markdown('<div class="card">',unsafe_allow_html=True); c3.subheader("Activities by Category"); c3.plotly_chart(f,use_container_width=True); c3.markdown('</div>',unsafe_allow_html=True)
+    data=[{"Group":"Status","Type":s,"Count":sum(a['status']==s for a in activities)} for s in STATUSES]+[{"Group":"Priority","Type":p,"Count":sum(a['priority']==p for a in activities)} for p in PRIORITIES]
+    f=px.bar(pd.DataFrame(data),x="Type",y="Count",color="Group",barmode="group")
+    c4.markdown('<div class="card">',unsafe_allow_html=True); c4.subheader("Status & Priority"); c4.plotly_chart(f,use_container_width=True); c4.markdown('</div>',unsafe_allow_html=True)
+
+
+def render_downloads():
+    st.markdown("## Downloads & Import")
+    st.markdown("### Data Export")
+    c1,c2,c3=st.columns(3)
+    c1.download_button("Export CSV",make_csv(activities),"activities.csv","text/csv",use_container_width=True)
+    c2.download_button("Export JSON",json.dumps(activities,ensure_ascii=False,indent=2),"activities.json","application/json",use_container_width=True)
+    c3.download_button("Export Excel",make_xlsx(activities),"activities.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",use_container_width=True)
+    st.markdown("### Printable calendar PDF")
+    st.caption("A3 landscape PDF exports for all offices, a selected office, or the detailed weekly planner.")
+    try:
+        from reportlab.lib import colors
+        from reportlab.lib.pagesizes import A3, landscape
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
+        office = st.selectbox("Calendar scope", ["All offices"] + OFFICES, format_func=lambda x: x if x=="All offices" else OFFICE_LABEL[x])
+        export_kind = st.radio("PDF format", ["Annual Calendar", "Weekly Detailed Planner"], horizontal=True)
+        if st.button("Prepare PDF",type="primary"):
+            selected=[a for a in activities if office=="All offices" or a["office"]==office]
+            buf=io.BytesIO(); doc=SimpleDocTemplate(buf,pagesize=landscape(A3),rightMargin=28,leftMargin=28,topMargin=25,bottomMargin=25)
+            styles=getSampleStyleSheet(); story=[Paragraph(settings["universityName"],styles["Title"]),Paragraph(f"{settings['directorateName']} · Annual Activity Calendar · {settings['academicYear']}",styles["Heading2"]),Spacer(1,12)]
+            if export_kind=="Weekly Detailed Planner":
+                selected.sort(key=lambda a:(a["date"],a.get("startTime","")))
+                data=[["Date","Office","Activity","Time","Venue","Coordinator","Status"]]+[[a["date"],OFFICE_LABEL[a["office"]],a["name"],f"{a['startTime']}–{a['endTime']}",a["venue"],a["coordinator"],a["status"]] for a in selected]
+                tbl=Table(data,repeatRows=1,colWidths=[75,110,230,90,140,130,75])
+                tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1e40af")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),.4,colors.HexColor("#cbd5e1")),("FONTSIZE",(0,0),(-1,-1),8),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f8fafc")])]))
+                story.append(tbl)
+            else:
+                summary=" · ".join(f"{OFFICE_LABEL[o]}: {sum(a['office']==o for a in selected)}" for o in OFFICES)
+                story += [Paragraph(summary,styles["Normal"]),Spacer(1,10)]
+                for mi in range(12):
+                    m=(7+mi)%12; y=int(settings["academicYear"].split("-")[0])+(1 if mi>=5 else 0)
+                    weeks=calendar.monthcalendar(y,m+1); data=[[calendar.month_name[m+1]+f" {y}","Mon","Tue","Wed","Thu","Fri","Sat","Sun"]]
+                    for wi,w in enumerate(weeks):
+                        row=["" if wi else ""]
+                        for daynum in w:
+                            if not daynum: row.append(""); continue
+                            dstr=f"{y}-{m+1:02d}-{daynum:02d}"
+                            names=[f"{a['startTime']} {a['name']}" for a in selected if a["date"]==dstr]
+                            row.append(f"{daynum}"+("\n"+"\n".join(names[:3]) if names else ""))
+                        data.append(row)
+                    table=Table(data,colWidths=[35]+[105]*7,rowHeights=[22]+[57]*len(weeks))
+                    table.setStyle(TableStyle([("SPAN",(0,0),(-1,0)),("BACKGROUND",(0,0),(-1,0),colors.HexColor("#eff6ff")),("TEXTCOLOR",(0,0),(-1,0),colors.HexColor("#1e40af")),("GRID",(0,0),(-1,-1),.4,colors.HexColor("#cbd5e1")),("FONTSIZE",(0,0),(-1,-1),7),("VALIGN",(0,0),(-1,-1),"TOP"),("BACKGROUND",(0,1),(-1,1),colors.HexColor("#f8fafc"))]))
+                    story += [table,Spacer(1,8)]
+            doc.build(story)
+            st.download_button("Download generated PDF",buf.getvalue(),"annual_activity_calendar.pdf","application/pdf")
+    except ImportError: st.warning("PDF support requires reportlab, listed in requirements.txt.")
+    st.markdown("### Import Activities")
+    st.warning("Import replaces the current activity list.")
+    up=st.file_uploader("Upload JSON, CSV, or Excel",type=["json","csv","xlsx","xls"])
+    if up and st.button("Replace activities from file",type="primary"):
+        try:
+            if up.name.lower().endswith(".json"):
+                data=json.load(up); data=data.get("activities",data) if isinstance(data,dict) else data
+            elif up.name.lower().endswith(".csv"): data=pd.read_csv(up).fillna("").to_dict("records")
+            else: data=pd.read_excel(up).fillna("").to_dict("records")
+            activities[:]=[clean_activity(x) for x in data]
+            st.success(f"Imported {len(activities)} activities."); st.rerun()
+        except Exception as exc: st.error(f"Could not import file: {exc}")
+
+
+def render_settings():
+    st.markdown("## Settings")
+    with st.form("settings_form"):
+        c1,c2=st.columns(2)
+        university=c1.text_input("University Name",settings["universityName"]); directorate=c2.text_input("Directorate Name",settings["directorateName"])
+        academic=c1.text_input("Academic Year",settings["academicYear"]); session=c2.text_input("Session",settings["session"])
+        prepared=c1.text_input("Prepared By",settings["preparedBy"]); version=c2.text_input("Version",settings["version"])
+        website=c1.text_input("Website",settings["footerWebsite"]); email=c2.text_input("Email",settings["footerEmail"]); phone=c1.text_input("Phone",settings["footerPhone"])
+        st.markdown("#### Office Colors")
+        color_cols=st.columns(4); colors={o:color_cols[i].color_picker(OFFICE_LABEL[o],settings["colors"][o],key=f"color_{o}") for i,o in enumerate(OFFICES)}
+        if st.form_submit_button("Save Settings",type="primary"):
+            settings.update({"universityName":university,"directorateName":directorate,"academicYear":academic,"session":session,"preparedBy":prepared,"version":version,"footerWebsite":website,"footerEmail":email,"footerPhone":phone,"colors":colors}); st.success("Settings saved."); st.rerun()
+    st.markdown("### Data")
+    c1,c2,c3=st.columns(3)
+    if c1.button("Reset Settings"): st.session_state.settings=json.loads(json.dumps(DEFAULT_SETTINGS)); st.rerun()
+    if c2.button("Clear All Activities"): st.session_state.activities=[]; st.rerun()
+    c3.download_button("Download Backup",json.dumps({"settings":settings,"activities":activities},indent=2),"portal_backup.json","application/json")
+    st.caption("Streamlit Community Cloud keeps session data in memory; export backups regularly. Persistent shared storage requires a database or hosting platform storage integration.")
+
+
+def render_help():
+    st.markdown("## Help")
+    st.markdown("""
+    <div class="card">
+    <p><b>Add activity:</b> Use the Add Activity button in the sidebar.</p>
+    <p><b>Edit activity:</b> Use Edit in the Activities list or in the relevant calendar month.</p>
+    <p><b>Reschedule:</b> Edit the activity date. The original portal supported drag-and-drop; Streamlit uses the activity editor instead.</p>
+    <p><b>Filter & search:</b> Use the filters above the calendar or activities table.</p>
+    <p><b>Print A3 wall calendar:</b> Downloads → Printable calendar PDF → Annual Calendar.</p>
+    <p><b>Data:</b> Export CSV, JSON, Excel or a full backup from Downloads. Import replaces the activity list.</p>
+    <p><b>Settings:</b> Change institutional text and office colors in Settings.</p>
+    </div>""",unsafe_allow_html=True)
+
+# Sidebar portal identity + navigation
+with st.sidebar:
+    st.markdown("<div style='display:flex;align-items:center;gap:12px;padding:8px 0 18px;border-bottom:1px solid #e2e8f0'><div style='background:#eff6ff;color:#1e40af;padding:12px;border-radius:12px;font-weight:800'>DSA</div><div><b>Student Affairs</b><br><small>Air University Islamabad</small></div></div>",unsafe_allow_html=True)
+    nav=["Dashboard","Calendar","Activities","Reports","Downloads","Settings","Help"]
+    selected=st.radio("Portal",nav,index=nav.index(st.session_state.view) if st.session_state.view in nav else 0,label_visibility="collapsed")
+    st.session_state.view=selected
+    st.markdown("---")
+    if st.button("＋ Add Activity",type="primary",use_container_width=True): st.session_state.add_dialog=True
+    st.markdown("<small>© 2026 DSA • AUI</small>",unsafe_allow_html=True)
+
+st.markdown(f"<div class='portal-header'><div style='display:flex;align-items:center;justify-content:space-between;gap:15px'><div style='width:70px;text-align:center;font-weight:800;color:#1e40af'>AU</div><div style='flex:1'><div style='text-align:center;font-size:.75rem;text-transform:uppercase;letter-spacing:.18em;color:#64748b'>{settings['directorateName']}</div><div class='portal-title'>{settings['universityName']}</div><div class='portal-subtitle'>Annual Activity Calendar · {settings['academicYear']}</div></div><div style='width:70px;text-align:center;font-weight:800;color:#1e40af'>DSA</div></div><div style='display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px'><div class='meta'><small>Session</small><br><b>{settings['session']}</b></div><div class='meta'><small>Prepared By</small><br><b>{settings['preparedBy']}</b></div><div class='meta'><small>Version</small><br><b>{settings['version']}</b></div><div class='meta'><small>Generated</small><br><b>{date.today().strftime('%b %d, %Y')}</b></div></div></div>",unsafe_allow_html=True)
+
+if "editing" in st.session_state:
+    existing=next((a for a in activities if a["id"]==st.session_state.editing),None)
+    if existing:
+        with st.expander("Edit Activity",expanded=True):
+            edit_activity_dialog(existing)
+            if st.button("Close editor"): del st.session_state.editing; st.rerun()
+    else: del st.session_state.editing
+if st.session_state.pop("add_dialog",False):
+    with st.expander("Add Activity",expanded=True): edit_activity_dialog()
+
+view=st.session_state.view
+if view=="Dashboard": render_dashboard()
+elif view=="Calendar": render_calendar([a for a in activities if matches(a,filters_ui("cal"))])
+elif view=="Activities": render_activities([a for a in activities if matches(a,filters_ui("act"))])
+elif view=="Reports": render_reports()
+elif view=="Downloads": render_downloads()
+elif view=="Settings": render_settings()
+elif view=="Help": render_help()
+
+st.markdown(f"<div style='border-top:1px solid #e2e8f0;margin-top:25px;padding:15px 3px;color:#64748b;font-size:.75rem;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px'><span><b>{settings['directorateName']}</b> · {settings['universityName']}</span><span>{settings['footerWebsite']}　{settings['footerEmail']}　{settings['footerPhone']}</span><span>Generated {date.today().strftime('%b %d, %Y')}</span></div>",unsafe_allow_html=True)
