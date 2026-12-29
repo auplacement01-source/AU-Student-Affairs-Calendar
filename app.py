@@ -102,8 +102,9 @@ supabase_client = get_database_client()
 st.session_state.supabase_client = supabase_client
 if supabase_client:
     try:
-        # Poll shared state so changes made by another user/session appear automatically.
-        st_autorefresh(interval=8000, key="supabase_live_refresh")
+        # Poll shared state while idle. Avoid reruns while an activity editor is open.
+        if not st.session_state.get("add_dialog") and not st.session_state.get("editing"):
+            st_autorefresh(interval=8000, key="supabase_live_refresh")
         remote_activities, remote_settings = load_remote_state(supabase_client)
         st.session_state.activities = [clean_activity(row) for row in remote_activities] if "clean_activity" in globals() else remote_activities
         st.session_state.settings = remote_settings
@@ -185,6 +186,10 @@ def edit_activity_dialog(activity=None):
                 if is_new: activities.append(new)
                 else: activities[:] = [new if x["id"] == a["id"] else x for x in activities]
                 save_remote_state()
+                if is_new:
+                    st.session_state.add_dialog = False
+                else:
+                    st.session_state.pop("editing", None)
                 st.success("Activity saved.")
                 st.rerun()
 
@@ -434,8 +439,12 @@ if "editing" in st.session_state:
             edit_activity_dialog(existing)
             if st.button("Close editor"): del st.session_state.editing; st.rerun()
     else: del st.session_state.editing
-if st.session_state.pop("add_dialog",False):
-    with st.expander("Add Activity",expanded=True): edit_activity_dialog()
+if st.session_state.get("add_dialog", False):
+    with st.expander("Add Activity", expanded=True):
+        edit_activity_dialog()
+        if st.button("Cancel adding activity", key="cancel_add_activity"):
+            st.session_state.add_dialog = False
+            st.rerun()
 
 view=st.session_state.view
 if view=="Dashboard": render_dashboard()
