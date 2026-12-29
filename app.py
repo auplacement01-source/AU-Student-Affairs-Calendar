@@ -320,6 +320,199 @@ def render_reports():
     c4.markdown('<div class="card">',unsafe_allow_html=True); c4.subheader("Status & Priority"); c4.plotly_chart(f,use_container_width=True); c4.markdown('</div>',unsafe_allow_html=True)
 
 
+def make_annual_pdf(rows, settings):
+    """A3 landscape: page 1 = 4x3 month overview, following pages = detailed listing."""
+    from pathlib import Path
+    from PIL import Image
+    from reportlab.lib.colors import HexColor, white
+    from reportlab.lib.pagesizes import A3, landscape
+    from reportlab.lib.utils import ImageReader, simpleSplit
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.pdfgen import canvas
+
+    W, H = landscape(A3)
+    M = 28
+    R, B = "Helvetica", "Helvetica-Bold"
+    NAVY, ACCENT, GREY = HexColor("#1e3a8a"), HexColor("#3b82f6"), HexColor("#64748b")
+    LINE, SOFT, INK = HexColor("#e2e8f0"), HexColor("#f8fafc"), HexColor("#1f2937")
+    COL = {k: HexColor(v) for k, v in {"SSC": "#2563eb", "Placement": "#16a34a", "Alumni": "#ea580c", "Joint": "#7c3aed"}.items()}
+    NAMES = {**OFFICE_LABEL, "Joint": "Joint Activity"}
+    NOTE = "Note: This calendar will also include events organized by student societies and clubs."
+
+    year_text = str(settings.get("academicYear") or date.today().year)
+    y0 = int(year_text[:4])
+    months = [(y0 + (i >= 5), (7 + i) % 12 + 1) for i in range(12)]  # Aug -> Jul
+    by_month = {m: [] for m in months}
+    for a in rows:
+        try:
+            d = date.fromisoformat(a["date"])
+        except ValueError:
+            continue
+        if (d.year, d.month) in by_month and a.get("status") != "Cancelled":
+            by_month[(d.year, d.month)].append((d, a))
+    for items in by_month.values():
+        items.sort(key=lambda x: (x[0], x[1].get("startTime", "")))
+    shown = [a for items in by_month.values() for _, a in items]
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(W, H), invariant=1)
+    c.setTitle(f"Annual Activity Calendar {year_text}")
+
+    def text(x, y, s, font=R, size=9, color=INK, align="l"):
+        c.setFont(font, size)
+        c.setFillColor(color)
+        {"l": c.drawString, "c": c.drawCentredString, "r": c.drawRightString}[align](x, y, str(s))
+
+    def fit(s, font, size, width):
+        s = " ".join(str(s).split())
+        if stringWidth(s, font, size) <= width:
+            return s
+        while s and stringWidth(s + "...", font, size) > width:
+            s = s[:-1]
+        return s.rstrip() + "..."
+
+    def box(x, y, w, h, fill, radius=0, stroke=None):
+        c.setFillColor(fill)
+        if stroke:
+            c.setStrokeColor(stroke)
+            c.setLineWidth(.7)
+        if radius:
+            c.roundRect(x, y, w, h, radius, stroke=bool(stroke), fill=1)
+        else:
+            c.rect(x, y, w, h, stroke=bool(stroke), fill=1)
+
+    def header(suffix=""):
+        box(0, H - 82, W, 82, NAVY)
+        box(0, H - 89, W, 7, ACCENT)
+        for name, x in (("air_university_logo.png", M), ("Logo-DSA.png", W - M - 66)):
+            path = Path(__file__).parent / "assets" / name
+            if path.exists():
+                img = Image.open(path).convert("RGBA")
+                if name == "air_university_logo.png":  # drop the white backdrop
+                    img.putdata([(r, g, b, 0) if min(r, g, b) > 225 else (r, g, b, al) for r, g, b, al in img.getdata()])
+                c.drawImage(ImageReader(img), x, H - 74, 66, 66, mask="auto", preserveAspectRatio=True)
+        text(W / 2, H - 30, settings.get("universityName", ""), B, 21, white, "c")
+        text(W / 2, H - 52, settings.get("directorateName", ""), B, 14, white, "c")
+        text(W / 2, H - 70, f"Annual Activity Calendar  \u2022  {year_text}{suffix}", R, 10.5, white, "c")
+
+    # ---------- Page 1: summary cards, legend, month grid ----------
+    header()
+    offices = [o for o in OFFICES if o != "Joint" or any(a["office"] == "Joint" for a in shown)]
+    cards = []
+    for o in offices:
+        mine = [a for a in shown if a["office"] == o]
+        sessions = sum("session" in a["name"].lower() for a in mine)
+        cards.append((NAMES[o], len(mine), f"{len(mine) - sessions} events  \u2022  {sessions} sessions", COL[o]))
+    cards.append(("Total Activities", len(shown), "", NAVY))
+    gap = 16
+    cw = (W - 2 * M - gap * (len(cards) - 1)) / len(cards)
+    for i, (label, total, sub, color) in enumerate(cards):
+        x, y = M + i * (cw + gap), H - 186
+        box(x, y, cw, 84, color, 6)
+        box(x + 7, y, cw - 7, 84, white, 4, LINE)
+        text(x + 20, y + 52, total, B, 22, color)
+        text(x + 20, y + 32, label, R, 11)
+        text(x + 20, y + 12, sub, R, 9, GREY)
+
+    box(M, H - 230, W - 2 * M, 34, SOFT, 6, LINE)
+    text(M + 14, H - 217, "Legend:", B, 10)
+    x = M + 68
+    for o in OFFICES:
+        c.setFillColor(COL[o])
+        c.circle(x, H - 213.5, 6, stroke=0, fill=1)
+        text(x + 12, H - 217, NAMES[o], R, 10)
+        x += 12 + stringWidth(NAMES[o], R, 10) + 40
+
+    top, bottom = H - 240, 34
+    mw, mh = (W - 2 * M - 3 * gap) / 4, (top - bottom - 2 * gap) / 3
+    for i, (y, m) in enumerate(months):
+        x = M + (i % 4) * (mw + gap)
+        yt = top - (i // 4) * (mh + gap)
+        box(x, yt - mh, mw, mh, white, 8, LINE)
+        box(x, yt - 26, mw, 26, NAVY, 8)
+        box(x, yt - 26, mw, 10, NAVY)
+        text(x + 10, yt - 17, f"{calendar.month_name[m]} {y}", B, 11.5, white)
+        items = by_month[(y, m)]
+        if not items:
+            continue
+        cols = 1 if len(items) <= 14 else 2 if len(items) <= 32 else 3
+        per = -(-len(items) // cols)
+        body = mh - 34
+        rh = body / per
+        size = max(4.5, min(7.8, rh * .72 / (2 if cols > 1 else 1)))
+        colw = (mw - 10) / cols
+        for j, (d, a) in enumerate(items):
+            ex = x + 5 + (j // per) * colw
+            cy = yt - 30 - (j % per + .5) * rh
+            c.setFillColor(COL[a["office"]])
+            c.circle(ex + 5, cy, min(3.4, rh * .3), stroke=0, fill=1)
+            text(ex + 12, cy - size * .35, f"{d.day:02d}", B, size, COL[a["office"]])
+            title_text, fs = " ".join(a["name"].split()), size
+            if stringWidth(title_text, R, fs) > colw - 30:
+                fs = min(size, rh / 2.25)  # smaller, so that a second line fits
+            lines = simpleSplit(title_text, R, fs, colw - 30) or [""]
+            limit = max(1, min(2, int(rh // (fs * 1.1))))
+            if len(lines) > limit:
+                lines = lines[:limit - 1] + [" ".join(lines[limit - 1:])]
+            base = cy - fs * .35 + (len(lines) - 1) * fs * .55
+            for k, line in enumerate(lines):
+                text(ex + 27, base - k * fs * 1.1, fit(line, R, fs, colw - 30), R, fs)
+    text(W / 2, 14, NOTE, R, 11, INK, "c")
+    c.showPage()
+
+    # ---------- Following pages: detailed listing ----------
+    def footer():
+        c.setStrokeColor(LINE)
+        c.line(M, 40, W - M, 40)
+        text(W / 2, 28, NOTE, "Helvetica-Oblique", 8, GREY, "c")
+        contact = [settings.get("footerWebsite") or "www.au.edu.pk",
+                   settings.get("footerEmail") or "studentaffairs@au.edu.pk",
+                   settings.get("footerPhone") or "+92 51 111 247 864"]
+        text(M, 14, "  \u2022  ".join(contact), R, 8, GREY)
+        text(W - M, 14, f"Prepared by {settings.get('preparedBy', '')}  \u2022  v{settings.get('version', '1.0')}  \u2022  {date.today():%d/%m/%Y}", R, 8, GREY, "r")
+
+    def new_page(suffix):
+        header("  \u2022  Detailed Listing" + suffix)
+        footer()
+        return H - 118
+
+    pos = new_page("")
+    ROW = 20
+    for (y, m), items in by_month.items():
+        if not items:
+            continue
+        title = f"{calendar.month_name[m]} {y}"
+        count = f"({len(items)} {'activity' if len(items) == 1 else 'activities'})"
+        if pos - 22 - ROW * min(len(items), 3) < 52:
+            c.showPage()
+            pos = new_page(" (cont.)")
+
+        def bar(label):
+            box(M, pos - 22, W - 2 * M, 22, NAVY, 4)
+            text(M + 10, pos - 15, label, B, 11.5, white)
+            return pos - 22
+
+        pos = bar(f"{title}  {count}")
+        for j, (d, a) in enumerate(items):
+            if pos - ROW < 52:
+                c.showPage()
+                pos = new_page(" (cont.)")
+                pos = bar(f"{title}  (cont.)")
+            pos -= ROW
+            color = COL[a["office"]]
+            box(M, pos, W - 2 * M, ROW, SOFT if j % 2 == 0 else white)
+            box(M, pos, 7, ROW, color)
+            text(M + 13, pos + 7, f"{d:%b %d}", B, 9, color)
+            text(M + 94, pos + 7, NAMES[a["office"]], B, 9, color)
+            text(M + 282, pos + 7, fit(a["name"], R, 9, W - 2 * M - 380), R, 9)
+            text(W - M - 12, pos + 7, a.get("status", ""), R, 9, GREY, "r")
+        pos -= 18
+
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
 def render_downloads():
     st.markdown("## Downloads & Import")
     st.markdown("### Data Export")
@@ -328,7 +521,7 @@ def render_downloads():
     c2.download_button("Export JSON",json.dumps(activities,ensure_ascii=False,indent=2),"activities.json","application/json",use_container_width=True)
     c3.download_button("Export Excel",make_xlsx(activities),"activities.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",use_container_width=True)
     st.markdown("### Printable calendar PDF")
-    st.caption("A3 landscape PDF exports for all offices, a selected office, or the detailed weekly planner.")
+    st.caption("A3 landscape: one-page annual overview plus detailed listing, or the weekly planner.")
     try:
         from reportlab.lib import colors
         from reportlab.lib.pagesizes import A3, landscape
@@ -336,33 +529,18 @@ def render_downloads():
         from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
         office = st.selectbox("Calendar scope", ["All offices"] + OFFICES, format_func=lambda x: x if x=="All offices" else OFFICE_LABEL[x])
         export_kind = st.radio("PDF format", ["Annual Calendar", "Weekly Detailed Planner"], horizontal=True)
-        if st.button("Prepare PDF",type="primary"):
+        if export_kind=="Annual Calendar":
+            chosen=[a for a in activities if office=="All offices" or a["office"]==office]
+            st.download_button("Download calendar PDF",make_annual_pdf(chosen,settings),"annual_activity_calendar.pdf","application/pdf",type="primary")
+        elif st.button("Prepare PDF",type="primary"):
             selected=[a for a in activities if office=="All offices" or a["office"]==office]
             buf=io.BytesIO(); doc=SimpleDocTemplate(buf,pagesize=landscape(A3),rightMargin=28,leftMargin=28,topMargin=25,bottomMargin=25)
             styles=getSampleStyleSheet(); story=[Paragraph(settings["universityName"],styles["Title"]),Paragraph(f"{settings['directorateName']} · Annual Activity Calendar · {settings['academicYear']}",styles["Heading2"]),Spacer(1,12)]
-            if export_kind=="Weekly Detailed Planner":
-                selected.sort(key=lambda a:(a["date"],a.get("startTime","")))
-                data=[["Date","Office","Activity","Time","Venue","Coordinator","Status"]]+[[a["date"],OFFICE_LABEL[a["office"]],a["name"],f"{a['startTime']}–{a['endTime']}",a["venue"],a["coordinator"],a["status"]] for a in selected]
-                tbl=Table(data,repeatRows=1,colWidths=[75,110,230,90,140,130,75])
-                tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1e40af")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),.4,colors.HexColor("#cbd5e1")),("FONTSIZE",(0,0),(-1,-1),8),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f8fafc")])]))
-                story.append(tbl)
-            else:
-                summary=" · ".join(f"{OFFICE_LABEL[o]}: {sum(a['office']==o for a in selected)}" for o in OFFICES)
-                story += [Paragraph(summary,styles["Normal"]),Spacer(1,10)]
-                for mi in range(12):
-                    m=(7+mi)%12; y=int(settings["academicYear"].split("-")[0])+(1 if mi>=5 else 0)
-                    weeks=calendar.monthcalendar(y,m+1); data=[[calendar.month_name[m+1]+f" {y}","Mon","Tue","Wed","Thu","Fri","Sat","Sun"]]
-                    for wi,w in enumerate(weeks):
-                        row=["" if wi else ""]
-                        for daynum in w:
-                            if not daynum: row.append(""); continue
-                            dstr=f"{y}-{m+1:02d}-{daynum:02d}"
-                            names=[f"{a['startTime']} {a['name']}" for a in selected if a["date"]==dstr]
-                            row.append(f"{daynum}"+("\n"+"\n".join(names[:3]) if names else ""))
-                        data.append(row)
-                    table=Table(data,colWidths=[35]+[105]*7,rowHeights=[22]+[57]*len(weeks))
-                    table.setStyle(TableStyle([("SPAN",(0,0),(-1,0)),("BACKGROUND",(0,0),(-1,0),colors.HexColor("#eff6ff")),("TEXTCOLOR",(0,0),(-1,0),colors.HexColor("#1e40af")),("GRID",(0,0),(-1,-1),.4,colors.HexColor("#cbd5e1")),("FONTSIZE",(0,0),(-1,-1),7),("VALIGN",(0,0),(-1,-1),"TOP"),("BACKGROUND",(0,1),(-1,1),colors.HexColor("#f8fafc"))]))
-                    story += [table,Spacer(1,8)]
+            selected.sort(key=lambda a:(a["date"],a.get("startTime","")))
+            data=[["Date","Office","Activity","Time","Venue","Coordinator","Status"]]+[[a["date"],OFFICE_LABEL[a["office"]],a["name"],f"{a['startTime']}–{a['endTime']}",a["venue"],a["coordinator"],a["status"]] for a in selected]
+            tbl=Table(data,repeatRows=1,colWidths=[75,110,230,90,140,130,75])
+            tbl.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,0),colors.HexColor("#1e40af")),("TEXTCOLOR",(0,0),(-1,0),colors.white),("GRID",(0,0),(-1,-1),.4,colors.HexColor("#cbd5e1")),("FONTSIZE",(0,0),(-1,-1),8),("VALIGN",(0,0),(-1,-1),"TOP"),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#f8fafc")])]))
+            story.append(tbl)
             doc.build(story)
             st.download_button("Download generated PDF",buf.getvalue(),"annual_activity_calendar.pdf","application/pdf")
     except ImportError: st.warning("PDF support requires reportlab, listed in requirements.txt.")
