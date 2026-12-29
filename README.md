@@ -1,6 +1,22 @@
 # Annual Activity Calendar — Streamlit
 
-A Streamlit recreation of the supplied Air University Student Affairs annual activity-calendar portal. It includes dashboard metrics, office-colored annual calendar, activity CRUD and search/filtering, reports, CSV/JSON/Excel import and export, printable A3 PDF exports, editable portal metadata, configurable office colors, and help.
+Streamlit recreation of the supplied Air University Student Affairs calendar portal, now with shared Supabase persistence. It includes dashboard metrics, office-colored annual calendar, activity creation/edit/duplicate/delete, search and filters, analytics, CSV/JSON/Excel import and export, PDF calendar downloads, editable portal metadata and office colors, and help.
+
+## Configure Supabase (required for cross-session live persistence)
+
+1. Create a Supabase project.
+2. In the Supabase Dashboard, open **SQL Editor** and run the contents of [`supabase_setup.sql`](supabase_setup.sql). This creates a single JSONB row for the portal's activities and settings and enables row-level security.
+3. In Supabase **Project Settings → API**, copy the Project URL and the **service_role** key.
+4. For local development, copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml`, then replace both example values. Do not commit `secrets.toml` to GitHub.
+5. On Streamlit Community Cloud, open the deployed app's **Settings → Secrets** and add:
+
+   ```toml
+   [supabase]
+   url = "https://YOUR_PROJECT_REF.supabase.co"
+   service_role_key = "YOUR_SERVICE_ROLE_KEY"
+   ```
+
+The service-role key stays server-side in Streamlit secrets; never place it in client/browser code or publish it. This app currently has no user login, so anyone with access to its URL can manage portal data. Restrict app access to authorized staff before using it with real operational data.
 
 ## Run locally
 
@@ -11,14 +27,16 @@ streamlit run app.py
 
 ## Deploy to Streamlit Community Cloud
 
-1. Put `app.py`, `requirements.txt`, and `.streamlit/config.toml` in the root of a GitHub repository.
-2. In Streamlit Community Cloud, create an app from that repository and set the main file path to `app.py`.
-3. Deploy. No secrets or external services are required.
+Push `app.py`, `requirements.txt`, `.streamlit/config.toml`, `.streamlit/secrets.toml.example`, `assets/`, and `supabase_setup.sql` to the repository. Create an app from the repository with `app.py` as the main file, then add the real Supabase credentials through the Cloud app's private Secrets settings as shown above. Never push the real `.streamlit/secrets.toml` file.
 
-## Data and customization
+## Live syncing and deletion
 
-The portal begins with an empty activity list because the supplied attachment was the UI component only; no store module, default activity dataset, or asset files were included. Add activities in the app or import a JSON/CSV/Excel file. Activity changes and settings are held in the Streamlit session; export a JSON backup regularly. For multi-user or durable shared persistence, connect a database/storage provider.
+With working Supabase credentials and the SQL setup complete, activity and settings changes are written to Supabase immediately. Each open app refreshes from the shared database every 8 seconds, so changes made by another session appear without reloading manually. **Settings → Clear All Activities** removes the activity list from the shared saved portal state; individual activity deletion also persists. Settings reset/save and imported replacement lists persist too. The database retains these changes across Streamlit restarts and future sessions.
 
-Institution name, directorate, academic year, session details, footer, and all four office colors can be changed from **Settings**. The supplied Air University logo is bundled at `assets/air_university_logo.png` and displayed in the header. The supplied Student Affairs/DSA logo is bundled at `assets/Logo-DSA.png` and shown beside it.
+Without credentials, the app displays a session-only warning and uses in-memory state; it cannot promise persistence in that mode.
 
-Streamlit does not provide the original browser drag-and-drop calendar interaction or React-style modal. Editing/rescheduling is available via the editor controls in the activity list/calendar month. The page navigation, palette, core activity management, analytics, and import/export workflows are represented.
+## Assets and customization
+
+The supplied Air University and Student Affairs logos are in `assets/`. Institutional text and office colors are editable from **Settings**. The original default activity dataset and store module were not included with the supplied source, so the initial database row starts with an empty activity list.
+
+Streamlit does not provide the original browser drag-and-drop calendar interaction or React-style modal. Activities can be edited/rescheduled via the editor controls in the activity list and calendar months.

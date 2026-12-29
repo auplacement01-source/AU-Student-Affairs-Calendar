@@ -10,6 +10,8 @@ from datetime import date, datetime, time
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from streamlit_autorefresh import st_autorefresh
+from supabase import create_client
 
 st.set_page_config(page_title="Annual Activity Calendar | Student Affairs", page_icon="📅", layout="wide", initial_sidebar_state="expanded")
 
@@ -45,17 +47,6 @@ html, body, [class*="css"] {font-family: Inter, system-ui, sans-serif;}
 """
 st.markdown(CSS, unsafe_allow_html=True)
 
-if "activities" not in st.session_state:
-    st.session_state.activities = []
-if "settings" not in st.session_state:
-    st.session_state.settings = json.loads(json.dumps(DEFAULT_SETTINGS))
-if "view" not in st.session_state:
-    st.session_state.view = "Dashboard"
-
-settings = st.session_state.settings
-activities = st.session_state.activities
-
-
 def clean_activity(raw):
     row = {k: raw.get(k, "") for k in FIELDS}
     row["id"] = str(row["id"] or uuid.uuid4())
@@ -65,6 +56,71 @@ def clean_activity(raw):
     row["status"] = row["status"] if row["status"] in STATUSES else "Planned"
     row["date"] = str(row["date"] or date.today().isoformat())[:10]
     return row
+
+
+@st.cache_resource
+def get_supabase_client(url, key):
+    return create_client(url, key)
+
+
+def get_database_client():
+    cfg = st.secrets.get("supabase", {})
+    url = cfg.get("url", "")
+    key = cfg.get("service_role_key", "")
+    if not url or not key:
+        return None
+    try:
+        return get_supabase_client(url, key)
+    except Exception as exc:
+        st.error(f"Could not connect to Supabase: {exc}")
+        return None
+
+
+def load_remote_state(client):
+    response = client.table("portal_state").select("id,activities,settings").eq("id", 1).limit(1).execute()
+    if response.data:
+        record = response.data[0]
+        return record.get("activities") or [], record.get("settings") or json.loads(json.dumps(DEFAULT_SETTINGS))
+    initial = {"id": 1, "activities": [], "settings": json.loads(json.dumps(DEFAULT_SETTINGS))}
+    client.table("portal_state").upsert(initial, on_conflict="id").execute()
+    return initial["activities"], initial["settings"]
+
+
+def save_remote_state():
+    client = st.session_state.get("supabase_client")
+    if not client:
+        return
+    try:
+        client.table("portal_state").upsert({"id": 1, "activities": st.session_state.activities, "settings": st.session_state.settings}, on_conflict="id").execute()
+        st.session_state.db_error = ""
+    except Exception as exc:
+        st.session_state.db_error = str(exc)
+        st.error(f"Could not save to Supabase: {exc}")
+
+
+supabase_client = get_database_client()
+st.session_state.supabase_client = supabase_client
+if supabase_client:
+    try:
+        # Poll shared state so changes made by another user/session appear automatically.
+        st_autorefresh(interval=8000, key="supabase_live_refresh")
+        remote_activities, remote_settings = load_remote_state(supabase_client)
+        st.session_state.activities = [clean_activity(row) for row in remote_activities] if "clean_activity" in globals() else remote_activities
+        st.session_state.settings = remote_settings
+        st.session_state.db_error = ""
+    except Exception as exc:
+        st.error(f"Supabase is configured but the database could not be read. Check the SQL setup and secrets: {exc}")
+        st.session_state.setdefault("activities", [])
+        st.session_state.setdefault("settings", json.loads(json.dumps(DEFAULT_SETTINGS)))
+else:
+    st.session_state.setdefault("activities", [])
+    st.session_state.setdefault("settings", json.loads(json.dumps(DEFAULT_SETTINGS)))
+
+if "view" not in st.session_state:
+    st.session_state.view = "Dashboard"
+
+settings = st.session_state.settings
+activities = st.session_state.activities
 
 
 def button_style(color):
@@ -128,6 +184,7 @@ def edit_activity_dialog(activity=None):
                 new = clean_activity({"id": a["id"], "office": office, "category": category, "name": name.strip(), "description": description, "date": activity_date.isoformat(), "venue": venue, "startTime": start.strftime("%H:%M"), "endTime": end.strftime("%H:%M"), "coordinator": coordinator, "audience": audience, "priority": priority, "status": status, "notes": notes})
                 if is_new: activities.append(new)
                 else: activities[:] = [new if x["id"] == a["id"] else x for x in activities]
+                save_remote_state()
                 st.success("Activity saved.")
                 st.rerun()
 
@@ -234,9 +291,9 @@ def render_activities(filtered):
             c1,c2,c3=st.columns(3)
             if c1.button("Edit",key=f"listedit_{a['id']}"): st.session_state.editing=a["id"]; st.rerun()
             if c2.button("Duplicate",key=f"dup_{a['id']}"):
-                clone=dict(a); clone["id"]=str(uuid.uuid4()); clone["name"] += " (Copy)"; activities.append(clone); st.success("Activity duplicated."); st.rerun()
+                clone=dict(a); clone["id"]=str(uuid.uuid4()); clone["name"] += " (Copy)"; activities.append(clone); save_remote_state(); st.success("Activity duplicated."); st.rerun()
             if c3.button("Delete",key=f"del_{a['id']}"):
-                activities[:]=[x for x in activities if x["id"]!=a["id"]]; st.rerun()
+                activities[:]=[x for x in activities if x["id"]!=a["id"]]; save_remote_state(); st.rerun()
 
 
 def render_reports():
@@ -314,6 +371,7 @@ def render_downloads():
             elif up.name.lower().endswith(".csv"): data=pd.read_csv(up).fillna("").to_dict("records")
             else: data=pd.read_excel(up).fillna("").to_dict("records")
             activities[:]=[clean_activity(x) for x in data]
+            save_remote_state()
             st.success(f"Imported {len(activities)} activities."); st.rerun()
         except Exception as exc: st.error(f"Could not import file: {exc}")
 
@@ -329,13 +387,13 @@ def render_settings():
         st.markdown("#### Office Colors")
         color_cols=st.columns(4); colors={o:color_cols[i].color_picker(OFFICE_LABEL[o],settings["colors"][o],key=f"color_{o}") for i,o in enumerate(OFFICES)}
         if st.form_submit_button("Save Settings",type="primary"):
-            settings.update({"universityName":university,"directorateName":directorate,"academicYear":academic,"session":session,"preparedBy":prepared,"version":version,"footerWebsite":website,"footerEmail":email,"footerPhone":phone,"colors":colors}); st.success("Settings saved."); st.rerun()
+            settings.update({"universityName":university,"directorateName":directorate,"academicYear":academic,"session":session,"preparedBy":prepared,"version":version,"footerWebsite":website,"footerEmail":email,"footerPhone":phone,"colors":colors}); save_remote_state(); st.success("Settings saved."); st.rerun()
     st.markdown("### Data")
     c1,c2,c3=st.columns(3)
-    if c1.button("Reset Settings"): st.session_state.settings=json.loads(json.dumps(DEFAULT_SETTINGS)); st.rerun()
-    if c2.button("Clear All Activities"): st.session_state.activities=[]; st.rerun()
+    if c1.button("Reset Settings"): st.session_state.settings=json.loads(json.dumps(DEFAULT_SETTINGS)); save_remote_state(); st.rerun()
+    if c2.button("Clear All Activities"): st.session_state.activities=[]; save_remote_state(); st.rerun()
     c3.download_button("Download Backup",json.dumps({"settings":settings,"activities":activities},indent=2),"portal_backup.json","application/json")
-    st.caption("Streamlit Community Cloud keeps session data in memory; export backups regularly. Persistent shared storage requires a database or hosting platform storage integration.")
+    st.caption("With Supabase configured, changes are saved centrally and synchronized between sessions. Clearing all activities deletes them from the shared database.")
 
 
 def render_help():
@@ -359,6 +417,10 @@ with st.sidebar:
     st.session_state.view=selected
     st.markdown("---")
     if st.button("＋ Add Activity",type="primary",use_container_width=True): st.session_state.add_dialog=True
+    if st.session_state.get("supabase_client"):
+        st.success("Supabase live sync · 8 sec", icon="🟢")
+    else:
+        st.warning("Database not configured · session-only", icon="⚠️")
     st.markdown("<small>© 2026 DSA • AUI</small>",unsafe_allow_html=True)
 
 logo_b64 = base64.b64encode(open("assets/air_university_logo.png", "rb").read()).decode("ascii")
