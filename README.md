@@ -19,6 +19,6 @@ streamlit run app.py
 
 The portal begins with an empty activity list because the supplied attachment was the UI component only; no store module, default activity dataset, or asset files were included. Add activities in the app or import a JSON/CSV/Excel file. Activity changes and settings are held in the Streamlit session; export a JSON backup regularly. For multi-user or durable shared persistence, connect a database/storage provider.
 
-Institution name, directorate, academic year, session details, footer, and all four office colors can be changed from **Settings**. The original logo files were not part of the supplied files, so the app uses AU/DSA text marks in their places. Replace those small header marks in `app.py` with your logo image markup if you provide the logos.
+Institution name, directorate, academic year, session details, footer, and all four office colors can be changed from **Settings**. The supplied Air University logo is bundled at `assets/air_university_logo.png` and displayed in the header. The supplied Student Affairs/DSA logo is bundled at `assets/Logo-DSA.png` and shown beside it.
 
 Streamlit does not provide the original browser drag-and-drop calendar interaction or React-style modal. Editing/rescheduling is available via the editor controls in the activity list/calendar month. The page navigation, palette, core activity management, analytics, and import/export workflows are represented.
