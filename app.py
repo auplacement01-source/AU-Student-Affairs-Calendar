@@ -18,7 +18,7 @@ st.set_page_config(page_title="Annual Activity Calendar | Student Affairs", page
 OFFICES = ["SSC", "Placement", "Alumni", "Joint"]
 OFFICE_LABEL = {"SSC": "Student Support Center", "Placement": "Placement Office", "Alumni": "Alumni Office", "Joint": "Joint Activities"}
 DEFAULT_COLORS = {"SSC": "#2563eb", "Placement": "#059669", "Alumni": "#f97316", "Joint": "#9333ea"}
-CATEGORIES = ["Workshop", "Seminar", "Training", "Orientation", "Internship activities", "Meeting", "Conference", "Community Service", "Career Fair", "Other"]
+CATEGORIES = ["Workshop", "Seminar", "Training", "Orientation", "Competition", "Meeting", "Conference", "Community Service", "Career Fair", "Other"]
 PRIORITIES = ["Low", "Medium", "High", "Critical"]
 STATUSES = ["Planned", "Confirmed", "Completed", "Pending", "Cancelled"]
 DEFAULT_SETTINGS = {"universityName": "Air University Islamabad", "directorateName": "Directorate of Student Affairs", "academicYear": f"{date.today().year}-{date.today().year + 1}", "session": "2026–2027", "preparedBy": "Directorate of Student Affairs", "version": "1.0", "footerWebsite": "", "footerEmail": "", "footerPhone": "", "colors": DEFAULT_COLORS.copy()}
@@ -626,8 +626,12 @@ if st.session_state.get("add_dialog", False):
 
 view=st.session_state.view
 if view=="Dashboard": render_dashboard()
-elif view=="Calendar": render_calendar([a for a in activities if matches(a,filters_ui("cal"))])
-elif view=="Activities": render_activities([a for a in activities if matches(a,filters_ui("act"))])
+elif view=="Calendar":
+    f = filters_ui("cal")  # build the filter widgets once
+    render_calendar([a for a in activities if matches(a, f)])
+elif view=="Activities":
+    f = filters_ui("act")  # build the filter widgets once
+    render_activities([a for a in activities if matches(a, f)])
 elif view=="Reports": render_reports()
 elif view=="Downloads": render_downloads()
 elif view=="Settings": render_settings()
