@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import calendar
 import io
 import json
@@ -360,7 +361,9 @@ with st.sidebar:
     if st.button("＋ Add Activity",type="primary",use_container_width=True): st.session_state.add_dialog=True
     st.markdown("<small>© 2026 DSA • AUI</small>",unsafe_allow_html=True)
 
-st.markdown(f"<div class='portal-header'><div style='display:flex;align-items:center;justify-content:space-between;gap:15px'><div style='width:70px;text-align:center;font-weight:800;color:#1e40af'>AU</div><div style='flex:1'><div style='text-align:center;font-size:.75rem;text-transform:uppercase;letter-spacing:.18em;color:#64748b'>{settings['directorateName']}</div><div class='portal-title'>{settings['universityName']}</div><div class='portal-subtitle'>Annual Activity Calendar · {settings['academicYear']}</div></div><div style='width:70px;text-align:center;font-weight:800;color:#1e40af'>DSA</div></div><div style='display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px'><div class='meta'><small>Session</small><br><b>{settings['session']}</b></div><div class='meta'><small>Prepared By</small><br><b>{settings['preparedBy']}</b></div><div class='meta'><small>Version</small><br><b>{settings['version']}</b></div><div class='meta'><small>Generated</small><br><b>{date.today().strftime('%b %d, %Y')}</b></div></div></div>",unsafe_allow_html=True)
+logo_b64 = base64.b64encode(open("assets/air_university_logo.png", "rb").read()).decode("ascii")
+dsa_logo_b64 = base64.b64encode(open("assets/Logo-DSA.png", "rb").read()).decode("ascii")
+st.markdown(f"<div class='portal-header'><div style='display:flex;align-items:center;justify-content:space-between;gap:15px'><div style='width:115px;flex:0 0 115px;text-align:center'><img src='data:image/png;base64,{logo_b64}' alt='Air University logo' style='width:110px;height:auto;object-fit:contain'></div><div style='flex:1'><div style='text-align:center;font-size:.75rem;text-transform:uppercase;letter-spacing:.18em;color:#64748b'>{settings['directorateName']}</div><div class='portal-title'>{settings['universityName']}</div><div class='portal-subtitle'>Annual Activity Calendar · {settings['academicYear']}</div></div><div style='width:115px;flex:0 0 115px;text-align:center'><img src='data:image/png;base64,{dsa_logo_b64}' alt='Student Affairs logo' style='width:88px;height:88px;object-fit:contain'></div></div><div style='display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:18px'><div class='meta'><small>Session</small><br><b>{settings['session']}</b></div><div class='meta'><small>Prepared By</small><br><b>{settings['preparedBy']}</b></div><div class='meta'><small>Version</small><br><b>{settings['version']}</b></div><div class='meta'><small>Generated</small><br><b>{date.today().strftime('%b %d, %Y')}</b></div></div></div>",unsafe_allow_html=True)
 
 if "editing" in st.session_state:
     existing=next((a for a in activities if a["id"]==st.session_state.editing),None)
