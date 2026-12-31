@@ -5,7 +5,11 @@ import calendar
 import io
 import json
 import uuid
-from datetime import date, datetime, time
+import re
+import zipfile
+import xml.etree.ElementTree as ET
+from html import escape
+from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 import plotly.express as px
@@ -103,7 +107,7 @@ st.session_state.supabase_client = supabase_client
 if supabase_client:
     try:
         # Poll shared state while idle. Avoid reruns while an activity editor is open.
-        if not st.session_state.get("add_dialog") and not st.session_state.get("editing"):
+        if not st.session_state.get("add_dialog") and not st.session_state.get("editing") and st.session_state.get("view") not in ("Bulk Import", "Downloads"):
             st_autorefresh(interval=8000, key="supabase_live_refresh")
         remote_activities, remote_settings = load_remote_state(supabase_client)
         st.session_state.activities = [clean_activity(row) for row in remote_activities] if "clean_activity" in globals() else remote_activities
@@ -238,7 +242,7 @@ def render_dashboard():
         st.subheader("Upcoming Activities")
         if not upcoming: st.info("No upcoming activities.")
         for a in upcoming:
-            st.markdown(f"<div style='border-left:5px solid {settings['colors'][a['office']]};padding:7px 10px;margin:7px 0;background:#f8fafc;border-radius:5px'><b>{a['name']}</b><br><small>{a['date']} · {a.get('startTime','')} · {a.get('venue') or 'Venue TBA'} · {OFFICE_LABEL[a['office']]}</small></div>", unsafe_allow_html=True)
+            st.markdown(f"<div style='border-left:5px solid {settings['colors'][a['office']]};padding:7px 10px;margin:7px 0;background:#f8fafc;border-radius:5px'><b>{escape(str(a['name']))}</b><br><small>{a['date']} · {escape(str(a.get('startTime','')))} · {escape(str(a.get('venue') or 'Venue TBA'))} · {OFFICE_LABEL[a['office']]}</small></div>", unsafe_allow_html=True)
         st.markdown('</div>', unsafe_allow_html=True)
     with right:
         counts = pd.DataFrame({"Office": [OFFICE_LABEL[o] for o in OFFICES], "Activities": [sum(a["office"] == o for a in activities) for o in OFFICES]})
@@ -272,7 +276,7 @@ def render_calendar(filtered):
             css = "today" if daystr == date.today().isoformat() else ""
             html += f"<div class='cal-day {css}'><b>{day_num}</b>"
             for a in day_acts[:3]:
-                html += f"<div class='event' style='background:{settings['colors'][a['office']]}' title='{a['name']}'>{a.get('startTime','')} {a['name']}</div>"
+                html += f"<div class='event' style='background:{settings['colors'][a['office']]}' title='{escape(str(a['name']), quote=True)}'>{escape(str(a.get('startTime','')))} {escape(str(a['name']))}</div>"
             if len(day_acts)>3: html += f"<small>+{len(day_acts)-3} more</small>"
             html += "</div>"
         st.markdown(html + "</div>", unsafe_allow_html=True)
@@ -513,6 +517,269 @@ def make_annual_pdf(rows, settings):
     return buf.getvalue()
 
 
+def _bulk_text(value):
+    if value is None or pd.isna(value):
+        return ""
+    return str(value).strip()
+
+
+def _bulk_key(value):
+    return re.sub(r"[^a-z0-9]", "", _bulk_text(value).lower())
+
+
+BULK_ALIASES = {
+    "name": ["name", "activity", "activity name", "event", "event name", "title", "program", "programme", "activity title", "event title", "name of event", "name of activity"],
+    "date": ["date", "event date", "activity date", "start date", "scheduled date"],
+    "office": ["office", "department", "organizing office", "responsible office", "unit"],
+    "category": ["category", "type", "activity type", "event type"],
+    "startTime": ["start time", "start", "from time", "time"],
+    "endTime": ["end time", "end", "to time"],
+    "venue": ["venue", "location", "place"],
+    "coordinator": ["coordinator", "organizer", "organiser", "person responsible", "focal person"],
+    "audience": ["audience", "target audience", "participants"],
+    "priority": ["priority"], "status": ["status"],
+    "description": ["description", "details"], "notes": ["notes", "remarks", "comments"],
+    "id": ["id"],
+}
+BULK_HEADER_MAP = {_bulk_key(alias): field for field, aliases in BULK_ALIASES.items() for alias in aliases}
+
+
+def _bulk_table(rows, label):
+    """Find a header containing at least activity name and date; accept leading title rows."""
+    for index, raw in enumerate(rows):
+        fields = [BULK_HEADER_MAP.get(_bulk_key(v)) for v in raw]
+        if "name" in fields and "date" in fields:
+            recognized = [f for f in fields if f]
+            if len(recognized) != len(set(recognized)):
+                raise ValueError(f"{label}: duplicate recognized column headings.")
+            records = []
+            for number, values in enumerate(rows[index + 1:], index + 2):
+                if not any(_bulk_text(v) for v in values):
+                    continue
+                mapped = {field: values[i] for i, field in enumerate(fields) if field and i < len(values)}
+                # Ignore repeated table header rows, e.g. Word tables copied by page.
+                if _bulk_key(mapped.get("name")) in {_bulk_key(v) for v in BULK_ALIASES["name"]} and _bulk_key(mapped.get("date")) in {_bulk_key(v) for v in BULK_ALIASES["date"]}:
+                    continue
+                records.append((f"{label}, row {number}", mapped))
+            return records
+    return None
+
+
+def _bulk_docx_rows(raw):
+    # DOCX files are ZIP archives containing WordprocessingML; no extra package required.
+    ns = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        member = archive.getinfo("word/document.xml")
+        if member.file_size > 20 * 1024 * 1024:
+            raise ValueError("The Word document is too large.")
+        root = ET.fromstring(archive.read(member))
+    tables = []
+    for number, table in enumerate(root.findall("./w:body/w:tbl", ns), 1):
+        rows = []
+        for tr in table.findall("./w:tr", ns):
+            cells = []
+            for cell in tr.findall("./w:tc", ns):
+                parts = ["".join(t.text or "" for t in p.findall(".//w:t", ns)) for p in cell.findall("./w:p", ns)]
+                cells.append("\n".join(parts))
+            rows.append(cells)
+        tables.append((f"Word table {number}", rows))
+    return tables
+
+
+def read_bulk_records(filename, raw):
+    ext = filename.rsplit(".", 1)[-1].lower()
+    if len(raw) > 15 * 1024 * 1024:
+        raise ValueError("Please upload a file smaller than 15 MB.")
+    if ext == "json":
+        data = json.loads(raw.decode("utf-8-sig"))
+        if isinstance(data, dict):
+            data = data.get("activities")
+        if not isinstance(data, list) or not all(isinstance(r, dict) for r in data):
+            raise ValueError("JSON must contain a list of activities or an activities list in a backup.")
+        result = [(f"JSON item {i}", {BULK_HEADER_MAP.get(_bulk_key(k), k): v for k, v in row.items() if isinstance(v, (str, int, float, bool)) or v is None}) for i, row in enumerate(data, 1)]
+    else:
+        if ext == "xlsx":
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                if sum(info.file_size for info in archive.infolist()) > 80 * 1024 * 1024:
+                    raise ValueError("The uncompressed Excel workbook is too large.")
+            frames = pd.read_excel(io.BytesIO(raw), sheet_name=None, header=None, dtype=object, engine="openpyxl")
+            tables = [(f"Sheet {name}", frame.values.tolist()) for name, frame in frames.items()]
+        elif ext == "csv":
+            frame = pd.read_csv(io.BytesIO(raw), header=None, dtype=object, keep_default_na=False, encoding="utf-8-sig")
+            tables = [("CSV", frame.values.tolist())]
+        elif ext == "docx":
+            tables = _bulk_docx_rows(raw)
+        else:
+            raise ValueError("Use .xlsx, .docx, .csv or .json. Save legacy .xls/.doc as .xlsx/.docx first.")
+        result = []
+        recognized = 0
+        for label, rows in tables:
+            records = _bulk_table(rows, label)
+            if records is not None:
+                recognized += 1
+                result.extend(records)
+        if not recognized:
+            raise ValueError("No table with Activity Name and Date headers was found. For Word, put events into a table.")
+    if not result:
+        raise ValueError("There are no activity rows in this file.")
+    if len(result) > 2000:
+        raise ValueError("Import up to 2,000 activities at a time.")
+    return result
+
+
+def _bulk_date(value):
+    if isinstance(value, (date, datetime)) and not pd.isna(value):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, (int, float)) and not pd.isna(value) and 1 <= value <= 100000:
+        return (datetime(1899, 12, 30) + timedelta(days=float(value))).date().isoformat()
+    s = _bulk_text(value)
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d %B %Y", "%d %b %Y", "%d-%b-%Y", "%B %d, %Y", "%b %d, %Y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError("Date must include day, month and year (e.g. 2027-02-04 or 04/02/2027).")
+
+
+def _bulk_time(value, fallback):
+    if isinstance(value, datetime):
+        return value.strftime("%H:%M")
+    if isinstance(value, time):
+        return value.strftime("%H:%M")
+    if isinstance(value, (int, float)) and not pd.isna(value) and 0 <= value < 1:
+        minutes = min(round(value * 1440), 1439)
+        return f"{minutes // 60:02d}:{minutes % 60:02d}"
+    s = _bulk_text(value)
+    if not s:
+        return fallback
+    for fmt in ("%H:%M", "%H:%M:%S", "%I:%M %p", "%I:%M%p", "%I %p", "%I%p"):
+        try:
+            return datetime.strptime(s.upper(), fmt).strftime("%H:%M")
+        except ValueError:
+            pass
+    raise ValueError(f"Invalid time: {s!r}. Use HH:MM or 10:00 AM.")
+
+
+def _bulk_choice(value, choices, fallback, field, aliases=None):
+    s = _bulk_text(value)
+    if not s:
+        return fallback
+    mapping = {_bulk_key(item): item for item in choices}
+    mapping.update({_bulk_key(k): v for k, v in (aliases or {}).items()})
+    if _bulk_key(s) not in mapping:
+        raise ValueError(f"Invalid {field}: {s!r}. Choose {', '.join(choices)}.")
+    return mapping[_bulk_key(s)]
+
+
+def validate_bulk_records(records, default_office):
+    valid, errors = [], []
+    for location, raw in records:
+        try:
+            name = _bulk_text(raw.get("name"))
+            if not name:
+                raise ValueError("Activity Name is required.")
+            row = {k: _bulk_text(raw.get(k)) for k in FIELDS}
+            row.update({
+                "id": row["id"] or str(uuid.uuid4()),
+                "name": name,
+                "date": _bulk_date(raw.get("date")),
+                "office": _bulk_choice(raw.get("office"), OFFICES, default_office, "office", {v:k for k,v in OFFICE_LABEL.items()}),
+                "category": _bulk_choice(raw.get("category"), CATEGORIES, "Other", "category"),
+                "priority": _bulk_choice(raw.get("priority"), PRIORITIES, "Medium", "priority"),
+                "status": _bulk_choice(raw.get("status"), STATUSES, "Planned", "status"),
+                "startTime": _bulk_time(raw.get("startTime"), "10:00"),
+                "endTime": _bulk_time(raw.get("endTime"), "12:00"),
+            })
+            if row["endTime"] < row["startTime"]:
+                raise ValueError("End time must not precede start time.")
+            valid.append(row)
+        except (ValueError, TypeError) as exc:
+            errors.append({"Row": location, "Problem": str(exc)})
+    return valid, errors
+
+
+def _bulk_identity(row):
+    return tuple(" ".join(_bulk_text(row.get(k)).lower().split()) for k in ("office", "name", "date", "startTime"))
+
+
+def bulk_new_events(existing, proposed):
+    seen = {_bulk_identity(a) for a in existing}
+    ids = {_bulk_text(a.get("id")) for a in existing}
+    additions = []
+    for row in proposed:
+        key = _bulk_identity(row)
+        if key in seen or row["id"] in ids:
+            continue
+        additions.append(row)
+        seen.add(key)
+        ids.add(row["id"])
+    return additions
+
+
+def _bulk_excel_template():
+    out = io.BytesIO()
+    pd.DataFrame(columns=["Activity Name", "Date", "Office", "Category", "Start Time", "End Time", "Venue", "Coordinator", "Target Audience", "Priority", "Status", "Description", "Notes"]).to_excel(out, index=False)
+    return out.getvalue()
+
+
+def render_bulk_import():
+    st.markdown("## Bulk Import Activities")
+    st.caption("Upload an Excel workbook or a Word document with a table; CSV and JSON are also supported. Preview and validate before saving.")
+    st.download_button("Download Excel import template", _bulk_excel_template(), "activity_import_template.xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", key="bulk_template")
+    with st.expander("File format and instructions"):
+        st.markdown("Use a header row containing **Activity Name** and **Date**. Other columns are optional: Office, Category, Start Time, End Time, Venue, Coordinator, Target Audience, Priority, Status, Description, Notes. For Word (.docx), insert a table with the same column headings; free-form paragraphs are not imported. All matching sheets/tables are read. Use YYYY-MM-DD or DD/MM/YYYY dates (day first).")
+        st.caption("Blank office uses the selected default; blank category = Other, priority = Medium, status = Planned, times = 10:00–12:00. Save old .xls/.doc files as .xlsx/.docx first.")
+    if st.session_state.get("bulk_import_result"):
+        st.success(st.session_state.pop("bulk_import_result"))
+    default_office = st.selectbox("Default office for rows without an office", OFFICES, format_func=lambda v: OFFICE_LABEL[v], key="bulk_office")
+    up = st.file_uploader("Upload activities", type=["xlsx", "docx", "csv", "json"], key="bulk_upload")
+    if not up:
+        return
+    try:
+        proposed, errors = validate_bulk_records(read_bulk_records(up.name, up.getvalue()), default_office)
+    except Exception as exc:
+        st.error(f"Could not read this file: {exc}")
+        return
+    if errors:
+        st.error(f"{len(errors)} invalid row(s). Correct them in your source file and upload it again. Nothing has been saved.")
+        st.dataframe(pd.DataFrame(errors), hide_index=True, use_container_width=True)
+    if not proposed:
+        return
+    mode = st.radio("Import mode", ["Add new activities (keep existing)", "Replace all existing activities"], key="bulk_mode")
+    replacing = mode.startswith("Replace")
+    base = [] if replacing else activities
+    additions = bulk_new_events(base, proposed)
+    duplicate_count = len(proposed) - len(additions)
+    st.info(f"{len(additions)} activities ready to import; {duplicate_count} duplicate(s) skipped.")
+    if additions:
+        preview = pd.DataFrame(additions).drop(columns=["id"])
+        preview["office"] = preview["office"].map(OFFICE_LABEL)
+        st.dataframe(preview, hide_index=True, use_container_width=True)
+    confirmed = True
+    if replacing:
+        st.warning("Replacing deletes existing activities. This is not needed for ordinary bulk additions.")
+        confirmed = st.checkbox("I confirm that I want to replace the entire calendar.", key="bulk_confirm_replace")
+    if st.button("Replace calendar" if replacing else "Import activities", type="primary", disabled=bool(errors) or not additions or not confirmed, key="bulk_submit"):
+        try:
+            client = st.session_state.get("supabase_client")
+            # Read the most recent shared activities immediately before saving.
+            latest = [clean_activity(a) for a in load_remote_state(client)[0]] if client else list(activities)
+            actual = bulk_new_events([] if replacing else latest, proposed)
+            if not actual:
+                st.info("No new activities to import.")
+                return
+            combined = ([] if replacing else latest) + actual
+            if client:
+                response = client.table("portal_state").update({"activities": combined}).eq("id", 1).execute()
+                if not response.data:
+                    raise RuntimeError("Database did not confirm the update. Please reload and check.")
+            activities[:] = combined
+            st.session_state["bulk_import_result"] = f"Imported {len(actual)} activities. {len(proposed)-len(actual)} duplicate(s) skipped. Calendar now contains {len(combined)} activities."
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save imported activities: {exc}")
+
+
 def render_downloads():
     st.markdown("## Downloads & Import")
     st.markdown("### Data Export")
@@ -544,19 +811,7 @@ def render_downloads():
             doc.build(story)
             st.download_button("Download generated PDF",buf.getvalue(),"annual_activity_calendar.pdf","application/pdf")
     except ImportError: st.warning("PDF support requires reportlab, listed in requirements.txt.")
-    st.markdown("### Import Activities")
-    st.warning("Import replaces the current activity list.")
-    up=st.file_uploader("Upload JSON, CSV, or Excel",type=["json","csv","xlsx","xls"])
-    if up and st.button("Replace activities from file",type="primary"):
-        try:
-            if up.name.lower().endswith(".json"):
-                data=json.load(up); data=data.get("activities",data) if isinstance(data,dict) else data
-            elif up.name.lower().endswith(".csv"): data=pd.read_csv(up).fillna("").to_dict("records")
-            else: data=pd.read_excel(up).fillna("").to_dict("records")
-            activities[:]=[clean_activity(x) for x in data]
-            save_remote_state()
-            st.success(f"Imported {len(activities)} activities."); st.rerun()
-        except Exception as exc: st.error(f"Could not import file: {exc}")
+    render_bulk_import()
 
 
 def render_settings():
@@ -588,14 +843,14 @@ def render_help():
     <p><b>Reschedule:</b> Edit the activity date. The original portal supported drag-and-drop; Streamlit uses the activity editor instead.</p>
     <p><b>Filter & search:</b> Use the filters above the calendar or activities table.</p>
     <p><b>Print A3 wall calendar:</b> Downloads → Printable calendar PDF → Annual Calendar.</p>
-    <p><b>Data:</b> Export CSV, JSON, Excel or a full backup from Downloads. Import replaces the activity list.</p>
+    <p><b>Data:</b> Export CSV, JSON, Excel or a full backup from Downloads. Use Bulk Import to append Excel (.xlsx), Word (.docx), CSV or JSON activities; preview before saving.</p>
     <p><b>Settings:</b> Change institutional text and office colors in Settings.</p>
     </div>""",unsafe_allow_html=True)
 
 # Sidebar portal identity + navigation
 with st.sidebar:
     st.markdown("<div style='display:flex;align-items:center;gap:12px;padding:8px 0 18px;border-bottom:1px solid #e2e8f0'><div style='background:#eff6ff;color:#1e40af;padding:12px;border-radius:12px;font-weight:800'>DSA</div><div><b>Student Affairs</b><br><small>Air University Islamabad</small></div></div>",unsafe_allow_html=True)
-    nav=["Dashboard","Calendar","Activities","Reports","Downloads","Settings","Help"]
+    nav=["Dashboard","Calendar","Activities","Bulk Import","Reports","Downloads","Settings","Help"]
     selected=st.radio("Portal",nav,index=nav.index(st.session_state.view) if st.session_state.view in nav else 0,label_visibility="collapsed")
     st.session_state.view=selected
     st.markdown("---")
@@ -632,6 +887,7 @@ elif view=="Calendar":
 elif view=="Activities":
     f = filters_ui("act")  # build the filter widgets once
     render_activities([a for a in activities if matches(a, f)])
+elif view=="Bulk Import": render_bulk_import()
 elif view=="Reports": render_reports()
 elif view=="Downloads": render_downloads()
 elif view=="Settings": render_settings()
